@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Feedback management</title><link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script></head><body>
+<form id="login" class="card login hide"><h1>Welcome back</h1><p class="muted">Team login</p>
+  <label for="email">Email</label><input id="email" type="email" required autocomplete="username">
+  <label for="pass">Password</label><input id="pass" type="password" required autocomplete="current-password">
+  <p class="err" id="loginErr" role="alert"></p><button class="full">Log in</button></form>
+<div id="app" class="shell hide">
+  <nav><b id="brandName">Feedback</b><button data-t="dash" class="on">📊 Dashboard</button><button data-t="list">💬 Feedback</button><button data-t="qrTab">🔳 QR code</button><button data-t="settings">⚙️ Settings</button><button id="out">Log out</button></nav>
+  <main class="main">
+  <section id="dash"></section>
+  <section id="list" class="hide"><h1>Feedback</h1>
+    <div class="chips" id="chips"><button class="on" data-c="">All</button><button data-c="action">Needs action</button><button data-c="New">New</button><button data-c="In progress">In progress</button><button data-c="Resolved">Resolved</button></div>
+    <div class="card row"><input id="q" placeholder="🔍 Search name, phone, text, staff">
+      <select id="fr"><option value="">All ratings</option><option value="low">1–3 stars</option><option value="high">4–5 stars</option></select>
+      <label class="muted">From<input id="from" type="date"></label><label class="muted">To<input id="to" type="date"></label>
+      <button class="alt" id="csv">Export CSV</button></div>
+    <div id="items"></div>
+  </section>
+  <section id="qrTab" class="hide"><h1>QR code</h1><div class="card" style="max-width:420px;text-align:center"><h2>Scan to share your feedback</h2><div id="qr"></div><p class="muted" id="qrUrl"></p>
+    <div class="row"><button id="dl">Download</button><button class="alt" id="print">Print</button></div></div></section>
+  <form id="settings" class="hide"><h1>Settings</h1><div class="card" style="max-width:560px">
+    <label for="sName">Business name</label><input id="sName" required maxlength="80">
+    <label for="sPlace">Google Place ID</label><input id="sPlace">
+    <label for="sColor">Brand colour</label><input id="sColor" type="color" style="height:46px">
+    <label for="sAsp">Items to rate (one per line)</label><textarea id="sAsp" rows="5"></textarea>
+    <label><input id="sStaff" type="checkbox" style="width:auto"> Ask which staff member served</label>
+    <p class="muted" id="saveMsg"></p><button>Save settings</button></div></form>
+  </main>
+</div>
+<script type="module">
+import { app, DEFAULTS, esc } from "./firebase.js";
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getDatabase, ref, get, set, update, remove, onValue } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+const auth = getAuth(app), db = getDatabase(app), $ = id => document.getElementById(id);
+let rows = [], stop = null, chip = "", visible = [];
+const tel = p => p.replace(/[^\d+]/g, "");
+// 10-digit numbers are treated as Indian mobiles
+const wa = p => { const d = p.replace(/\D/g, ""); return d.length === 10 ? "91" + d : d; };
+const STATUSES = ["New","In progress","Resolved"];
+const day = t => new Date(t).toLocaleDateString("en-CA");
+
+$("login").onsubmit = async e => { e.preventDefault(); $("loginErr").textContent = "";
+  try { await signInWithEmailAndPassword(auth, $("email").value, $("pass").value); }
+  catch { $("loginErr").textContent = "Wrong email or password."; } };
+$("out").onclick = () => signOut(auth);
+
+onAuthStateChanged(auth, async user => {
+  if (stop) { stop(); stop = null; }
+  rows = []; $("app").classList.add("hide"); $("login").classList.toggle("hide", !!user);
+  if (!user) return;
+  try { if ((await get(ref(db, "team/" + user.uid))).val() !== true) throw 0; }
+  catch { $("login").classList.remove("hide"); $("loginErr").textContent = "This account is not on the team list. User ID: " + user.uid; return signOut(auth).then(() => $("loginErr").textContent = "Not on the team list. Add this ID under team: " + user.uid); }
+  $("app").classList.remove("hide");
+  stop = onValue(ref(db, "feedback"), s => {
+    rows = Object.entries(s.val() || {}).map(([id,v]) => ({ id, ...v })).sort((a,b) => b.createdAt - a.createdAt);
+    dashboard(); list(); });
+  const s = await get(ref(db, "settings")), c = s.exists() ? { ...DEFAULTS, aspects: [], ...s.val() } : DEFAULTS;
+  $("sName").value = c.businessName; $("sPlace").value = c.placeId; $("sAsp").value = c.aspects.join("\n"); $("sStaff").checked = c.askStaff; $("sColor").value = c.color; brand(c);
+});
+
+function brand(c) { $("brandName").textContent = c.businessName; document.documentElement.style.setProperty("--brand", c.color); }
+
+document.querySelector("nav").onclick = e => { const t = e.target.dataset.t; if (!t) return;
+  ["dash","list","qrTab","settings"].forEach(i => $(i).classList.toggle("hide", i !== t));
+  document.querySelectorAll("[data-t]").forEach(b => b.classList.toggle("on", b === e.target)); };
+
+function bar(label, value, max, text) {
+  return `<div class="line"><span>${esc(label)}</span><div class="bar"><i style="width:${max ? value/max*100 : 0}%"></i></div><span>${text ?? value}</span></div>`;
+}
+function dashboard() {
+  const n = rows.length, avg = n ? (rows.reduce((s,r) => s + r.rating, 0)/n).toFixed(1) : "–";
+  const happy = n ? Math.round(rows.filter(r => r.rating >= 4).length / n * 100) + "%" : "–";
+  const open = rows.filter(r => r.rating < 4 && r.status !== "Resolved").length;
+  const asp = {}; rows.forEach(r => Object.entries(r.aspects || {}).forEach(([k,v]) => (asp[k] ||= []).push(v)));
+  const days = [...Array(7)].map((_,i) => { const d = new Date(); d.setDate(d.getDate() - 6 + i); return day(d); });
+  const per = days.map(d => rows.filter(r => day(r.createdAt) === d).length), max = Math.max(1, ...per);
+  $("dash").innerHTML = `<h1>Dashboard</h1><div class="kpis">
+    <div class="card">Total feedback<b>${n}</b></div><div class="card">Average rating<b>${avg} ★</b></div>
+    <div class="card">Happy customers<b>${happy}</b></div><div class="card">Open complaints<b>${open}</b></div></div>
+    <div class="two"><div class="card"><h2>Rating breakdown</h2>${[5,4,3,2,1].map(s => bar(s+" ★", rows.filter(r => r.rating === s).length, n)).join("")}</div>
+    <div class="card"><h2>Item scores</h2>${Object.entries(asp).map(([k,v]) => { const a = v.reduce((x,y) => x+y, 0)/v.length; return bar(k, a, 5, a.toFixed(1)); }).join("") || `<p class="muted">No data yet.</p>`}</div></div>
+    <div class="card"><h2>Feedback in the last 7 days</h2><div class="cols">${days.map((d,i) => `<div>${per[i]}<i style="height:${per[i]/max*80}%"></i>${d.slice(5)}</div>`).join("")}</div></div>`;
+}
+function list() {
+  // keep unsaved notes on screen when new feedback arrives
+  const drafts = {};
+  document.querySelectorAll("#items [data-id][data-dirty]").forEach(c => drafts[c.dataset.id] = [...c.querySelectorAll("[data-f]")].map(f => f.value));
+  const q = $("q").value.toLowerCase(), fr = $("fr").value, fs = chip, from = $("from").value, to = $("to").value;
+  const shown = rows.filter(r => (!q || [r.name,r.phone,r.comment,r.staff].join(" ").toLowerCase().includes(q))
+    && (!fr || (fr === "low" ? r.rating < 4 : r.rating >= 4)) && (!fs || (fs === "action" ? r.rating < 4 && r.status !== "Resolved" : r.status === fs))
+    && (!from || day(r.createdAt) >= from) && (!to || day(r.createdAt) <= to));
+  visible = shown;
+  $("items").innerHTML = shown.map(r => `<div class="card ${r.rating < 4 ? "low" : ""}" data-id="${esc(r.id)}">
+    <div class="head"><span><b class="gold">${"★".repeat(Number(r.rating))}</b> <b>${esc(r.name || "Anonymous")}</b></span><span><span class="badge ${r.status === "In progress" ? "prog" : esc(r.status)}">${esc(r.status)}</span> <span class="muted">${new Date(r.createdAt).toLocaleString()}</span></span></div>
+    <p>${esc(r.comment)}</p>
+    <div class="muted">${r.phone ? esc(r.phone) : "No phone"} ${r.staff ? "· Served by " + esc(r.staff) : ""}<br>
+    ${Object.entries(r.aspects || {}).map(([k,v]) => esc(k) + ": " + Number(v)).join(" · ")}</div>
+    ${r.phone ? `<div class="acts"><a class="btn alt" href="tel:${esc(tel(r.phone))}">📞 Call</a><a class="btn alt" target="_blank" rel="noopener" href="https://wa.me/${wa(r.phone)}">💬 WhatsApp</a></div>` : ""}
+    <div class="row" style="margin:10px 0"><select data-f="status">${STATUSES.map(s => `<option ${s === r.status ? "selected" : ""}>${s}</option>`).join("")}</select>
+    <input data-f="assignee" placeholder="Assigned to" value="${esc(r.assignee)}"></div>
+    <textarea data-f="notes" rows="2" placeholder="Notes">${esc(r.notes)}</textarea>
+    <div class="acts"><button data-a="save">Save</button><button class="danger" data-a="del">Delete</button></div></div>`).join("") || `<div class="card">No feedback found.</div>`;
+  document.querySelectorAll("#items [data-id]").forEach(c => { const d = drafts[c.dataset.id]; if (d) { c.dataset.dirty = 1; c.querySelectorAll("[data-f]").forEach((f,i) => f.value = d[i]); } });
+}
+$("chips").onclick = e => { if (e.target.dataset.c === undefined) return; chip = e.target.dataset.c;
+  [...$("chips").children].forEach(b => b.classList.toggle("on", b === e.target)); list(); };
+// values starting with = + - @ are prefixed so spreadsheets do not run them as formulas
+const cell = v => { v = String(v ?? ""); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+$("csv").onclick = () => {
+  const out = [["Date","Rating","Comment","Name","Phone","Staff","Items","Status","Assigned to","Notes"], ...visible.map(r => [new Date(r.createdAt).toLocaleString(), r.rating, r.comment, r.name, r.phone, r.staff,
+    Object.entries(r.aspects || {}).map(([k,v]) => k + ": " + v).join("; "), r.status, r.assignee, r.notes])];
+  const blob = new Blob(["\ufeff" + out.map(l => l.map(cell).join(",")).join("\n")], { type: "text/csv" });
+  Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: "feedback.csv" }).click();
+};
+["q","fr","from","to"].forEach(i => $(i).oninput = list);
+$("items").oninput = e => { const c = e.target.closest("[data-id]"); if (c) c.dataset.dirty = 1; };
+$("items").onclick = async e => {
+  const a = e.target.dataset.a; if (!a) return;
+  const card = e.target.closest("[data-id]"), path = ref(db, "feedback/" + card.dataset.id);
+  try {
+    if (a === "del") { if (confirm("Delete this feedback permanently?")) await remove(path); return; }
+    const data = Object.fromEntries([...card.querySelectorAll("[data-f]")].map(f => [f.dataset.f, f.value]));
+    delete card.dataset.dirty; await update(path, data); e.target.textContent = "Saved ✓";
+  } catch (x) { alert("Could not save: " + x.message); }
+};
+$("settings").onsubmit = async e => { e.preventDefault();
+  const aspects = [...new Set($("sAsp").value.split("\n").map(s => s.replace(/[.#$\[\]\/]/g, " ").trim()).filter(Boolean))];
+  try { await set(ref(db, "settings"), { businessName: $("sName").value.trim(), placeId: $("sPlace").value.trim(), aspects, askStaff: $("sStaff").checked, color: $("sColor").value });
+    brand({ businessName: $("sName").value, color: $("sColor").value });
+    $("saveMsg").textContent = "Saved."; } catch (x) { $("saveMsg").textContent = "Could not save: " + x.message; } };
+
+const url = new URL("feedback.html", location.href).href;
+$("qrUrl").textContent = url;
+new QRCode($("qr"), { text: url, width: 320, height: 320 });
+const png = () => { const src = $("qr").querySelector("canvas"), c = document.createElement("canvas"); c.width = c.height = 360;
+  const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0,0,360,360); x.drawImage(src,20,20,320,320); return c.toDataURL(); };
+$("dl").onclick = () => Object.assign(document.createElement("a"), { href: png(), download: "feedback-qr.png" }).click();
+$("print").onclick = () => { const w = window.open(""); if (!w) return alert("Allow pop-ups to print.");
+  w.document.write(`<body style="text-align:center;font-family:sans-serif"><h1>${esc($("sName").value)}</h1><h2>Scan to share your feedback</h2><img src="${png()}" onload="print()"></body>`); w.document.close(); };
+</script></body></html>
